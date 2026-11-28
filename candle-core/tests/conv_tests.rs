@@ -975,7 +975,24 @@ fn conv2d_grad_noncontiguous_kernel(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+fn conv1d_noncontiguous_kernel(dev: &Device) -> Result<()> {
+    let input = Tensor::arange(1f32, 17., dev)?.reshape((1, 2, 8))?;
+    let weights = Tensor::arange(1f32, 25., dev)?.reshape((3, 4, 2))?;
+    let kernel = weights.narrow(1, 1, 2)?;
+    assert!(!kernel.is_contiguous());
+    let actual = input.conv1d(&kernel, 0, 2, 1, 1)?;
+    let expected = input.conv1d(&kernel.contiguous()?, 0, 2, 1, 1)?;
+    assert_eq!(actual.to_vec3::<f32>()?, expected.to_vec3::<f32>()?);
+    Ok(())
+}
+
 test_device!(conv1d, conv1d_cpu, conv1d_gpu, conv1d_metal);
+test_device!(
+    conv1d_noncontiguous_kernel,
+    conv1d_noncontiguous_kernel_cpu,
+    conv1d_noncontiguous_kernel_gpu,
+    conv1d_noncontiguous_kernel_metal
+);
 test_device!(
     conv1d_small,
     conv1d_small_cpu,

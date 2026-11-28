@@ -362,6 +362,11 @@ impl CudaDevice {
 }
 
 impl CudaDevice {
+    /// Creates a Candle device bound to an existing stream and its CUDA context.
+    pub fn from_stream(stream: Arc<cudarc::driver::CudaStream>) -> Result<Self> {
+        Self::from_context_and_stream(stream.context().clone(), stream)
+    }
+
     pub fn new_with_stream(ordinal: usize) -> Result<Self> {
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
         let stream = context.new_stream().w()?;

@@ -5,10 +5,12 @@ use half::{bf16, f16};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::CompareOp;
-use pyo3::types::{IntoPyDict, PyDict, PyString, PyTuple};
+use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyString, PyTuple};
 use pyo3::{IntoPyObject, IntoPyObjectExt};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[cfg(feature = "mkl")]
@@ -21,6 +23,11 @@ use ::candle::{quantized::QTensor, DType, Device, Module, Tensor, WithDType};
 
 mod utils;
 use utils::wrap_err;
+
+mod accelerator;
+mod device_conv_pool;
+mod device_nn;
+mod device_rng;
 
 mod shape;
 use shape::{PyShape, PyShapeWithHole};
@@ -357,6 +364,124 @@ impl PyTensor {
         Ok(torch_tensor)
     }
 
+    fn _to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .detach(|| {
+                let flat = self.0.flatten_all()?;
+                macro_rules! raw {
+                    ($ty:ty, $method:ident) => {
+                        flat.to_vec1::<$ty>()?
+                            .into_iter()
+                            .flat_map(|x| x.$method())
+                            .collect::<Vec<u8>>()
+                    };
+                }
+                Ok(match flat.dtype() {
+                    DType::U8 => flat.to_vec1::<u8>()?,
+                    DType::U32 => raw!(u32, to_ne_bytes),
+                    DType::I16 => raw!(i16, to_ne_bytes),
+                    DType::I32 => raw!(i32, to_ne_bytes),
+                    DType::I64 => raw!(i64, to_ne_bytes),
+                    DType::BF16 => raw!(bf16, to_ne_bytes),
+                    DType::F16 => raw!(f16, to_ne_bytes),
+                    DType::F32 => raw!(f32, to_ne_bytes),
+                    DType::F64 => raw!(f64, to_ne_bytes),
+                    DType::F8E4M3 => flat
+                        .to_vec1::<F8E4M3>()?
+                        .into_iter()
+                        .map(|x| x.to_bits())
+                        .collect(),
+                    dtype => ::candle::bail!("raw byte conversion is unsupported for {dtype:?}"),
+                })
+            })
+            .map_err(wrap_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn _broadcast_matmul(&self, rhs: &Self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.broadcast_matmul(&rhs.0))
+            .map(PyTensor)
+            .map_err(wrap_err)
+    }
+
+    fn _device_ordinal(&self) -> Option<usize> {
+        #[cfg(feature = "metal")]
+        if let Device::Metal(metal) = self.0.device() {
+            return Some(metal.ordinal());
+        }
+        match self.0.device().location() {
+            ::candle::DeviceLocation::Cpu => None,
+            ::candle::DeviceLocation::Cuda { gpu_id } => Some(gpu_id),
+            ::candle::DeviceLocation::Metal { .. } => None,
+        }
+    }
+
+    fn _reshape_explicit(&self, shape: Vec<usize>) -> PyResult<Self> {
+        self.0.reshape(shape).map(PyTensor).map_err(wrap_err)
+    }
+
+    fn _permute_explicit(&self, dims: Vec<usize>) -> PyResult<Self> {
+        self.0.permute(dims).map(PyTensor).map_err(wrap_err)
+    }
+
+    fn _broadcast_explicit(&self, shape: Vec<usize>) -> PyResult<Self> {
+        self.0.broadcast_as(shape).map(PyTensor).map_err(wrap_err)
+    }
+
+    fn _repeat_explicit(&self, repeats: Vec<usize>, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.repeat(repeats))
+            .map(PyTensor)
+            .map_err(wrap_err)
+    }
+
+    fn _force_contiguous(&self, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| self.0.force_contiguous())
+            .map(PyTensor)
+            .map_err(wrap_err)
+    }
+
+    fn _storage_offset(&self) -> usize {
+        self.0.layout().start_offset()
+    }
+
+    fn _narrow_with_step(
+        &self,
+        dim: usize,
+        start: usize,
+        len: usize,
+        step: usize,
+    ) -> PyResult<Self> {
+        self.0
+            .narrow_with_step(dim, start, len, step)
+            .map(PyTensor)
+            .map_err(wrap_err)
+    }
+
+    fn _copy_from(&self, source: &Self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let cross_stream = self.0.device().is_cuda()
+                && !self.0.device().same_device(source.0.device());
+            #[cfg(feature = "cuda")]
+            if cross_stream && source.0.device().is_cuda() {
+                use ::candle::cuda_backend::cudarc::driver::sys::CUstreamCaptureStatus;
+                let stream = source.0.device().as_cuda_device()?.cuda_stream();
+                let status = stream.capture_status().map_err(::candle::Error::wrap)?;
+                if status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+                    ::candle::bail!("copy into a different allocation stream during CUDA graph capture is unavailable");
+                }
+            }
+            let source = source.0.to_device(self.0.device())?;
+            self.0.copy_from_contiguous(&source)?;
+            // The storage backend currently schedules this write on the owning
+            // stream. Complete it before returning to a caller on another stream.
+            if cross_stream {
+                self.0.device().synchronize()?;
+            }
+            Ok(())
+        })
+        .map_err(wrap_err)
+    }
+
     #[getter]
     /// Gets the tensor's shape.
     /// &RETURNS&: Tuple[int]
@@ -515,6 +640,33 @@ impl PyTensor {
     /// &RETURNS&: Tensor
     fn broadcast_div(&self, rhs: &Self) -> PyResult<Self> {
         Ok(PyTensor(self.0.broadcast_div(rhs).map_err(wrap_err)?))
+    }
+
+    fn _unary_pointwise(&self, name: &str, py: Python<'_>) -> PyResult<Self> {
+        py.detach(|| match name {
+            "ceil" => self.0.ceil(),
+            "floor" => self.0.floor(),
+            "neg" => self.0.neg(),
+            "recip" => self.0.recip(),
+            "relu" => self.0.relu(),
+            "rsqrt" => {
+                let dtype = self.0.dtype();
+                let work_dtype = match dtype {
+                    DType::F16 | DType::BF16 => DType::F32,
+                    other => other,
+                };
+                self.0
+                    .to_dtype(work_dtype)?
+                    .sqrt()?
+                    .recip()?
+                    .to_dtype(dtype)
+            }
+            "sigmoid" => candle_nn::ops::sigmoid(&self.0),
+            "tanh" => self.0.tanh(),
+            _ => ::candle::bail!("unknown pointwise operation {name}"),
+        })
+        .map(PyTensor)
+        .map_err(wrap_err)
     }
 
     #[pyo3(text_signature = "(self, on_true:Tensor, on_false:Tensor)")]
@@ -1283,8 +1435,10 @@ impl PyQTensor {
 #[pyo3(text_signature = "(path:Union[str,PathLike])")]
 /// Loads a safetensors file. Returns a dictionary mapping tensor names to tensors.
 /// &RETURNS&: Dict[str,Tensor]
-fn load_safetensors(path: &str, py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let res = ::candle::safetensors::load(path, &Device::Cpu).map_err(wrap_err)?;
+fn load_safetensors(path: PathBuf, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let res = py
+        .detach(|| ::candle::safetensors::load(path, &Device::Cpu))
+        .map_err(wrap_err)?;
     let res = res
         .into_iter()
         .map(|(key, value)| (key, PyTensor(value)))
@@ -1292,19 +1446,46 @@ fn load_safetensors(path: &str, py: Python<'_>) -> PyResult<Py<PyAny>> {
     res.into_py_dict(py)?.into_pyobject(py)?.into_py_any(py)
 }
 
+type SafetensorsMetadata = HashMap<String, String>;
+
 #[pyfunction]
-#[pyo3(text_signature = "(path:Union[str,PathLike], tensors:Dict[str,Tensor])")]
-/// Saves a dictionary of tensors to a safetensors file.
+#[pyo3(signature = (path, *, device = None), text_signature = "(path:Union[str,PathLike], *, device:Optional[Device]=None)")]
+/// Loads tensors and optional string metadata from a safetensors file. The default device is CPU.
+/// &RETURNS&: Tuple[Dict[str,Tensor],Optional[Dict[str,str]]]
+fn load_safetensors_with_metadata<'py>(
+    path: PathBuf,
+    device: Option<PyDevice>,
+    py: Python<'py>,
+) -> PyResult<(Bound<'py, PyDict>, Option<SafetensorsMetadata>)> {
+    let device = device.unwrap_or(PyDevice::Cpu).as_device()?;
+    let loaded = py
+        .detach(|| ::candle::safetensors::load_with_metadata(path, &device))
+        .map_err(wrap_err)?;
+    let tensors = loaded
+        .tensors
+        .into_iter()
+        .map(|(name, tensor)| (name, PyTensor(tensor)))
+        .collect::<Vec<_>>()
+        .into_py_dict(py)?;
+    Ok((tensors, loaded.metadata))
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, tensors, *, metadata = None), text_signature = "(path:Union[str,PathLike], tensors:Dict[str,Tensor], *, metadata:Optional[Dict[str,str]]=None)")]
+/// Saves a dictionary of tensors and optional string metadata to a safetensors file.
 /// &RETURNS&: None
 fn save_safetensors(
-    path: &str,
-    tensors: std::collections::HashMap<String, PyTensor>,
+    path: PathBuf,
+    tensors: HashMap<String, PyTensor>,
+    metadata: Option<SafetensorsMetadata>,
+    py: Python<'_>,
 ) -> PyResult<()> {
     let tensors = tensors
         .into_iter()
-        .map(|(s, t)| (s, t.0))
-        .collect::<std::collections::HashMap<_, _>>();
-    ::candle::safetensors::save(&tensors, path).map_err(wrap_err)
+        .map(|(name, tensor)| (name, tensor.0))
+        .collect();
+    py.detach(|| ::candle::safetensors::save_with_metadata(&tensors, metadata, path))
+        .map_err(wrap_err)
 }
 
 #[pyfunction]
@@ -1527,6 +1708,7 @@ fn candle_utils(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_gguf, m)?)?;
     m.add_function(wrap_pyfunction!(save_gguf, m)?)?;
     m.add_function(wrap_pyfunction!(load_safetensors, m)?)?;
+    m.add_function(wrap_pyfunction!(load_safetensors_with_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(save_safetensors, m)?)?;
     Ok(())
 }
@@ -1610,6 +1792,98 @@ fn candle_functional_m(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()>
     Ok(())
 }
 
+#[pyfunction]
+fn _from_bytes(
+    data: &[u8],
+    shape: Vec<usize>,
+    dtype: PyDType,
+    py: Python<'_>,
+) -> PyResult<PyTensor> {
+    let dtype = dtype.0;
+    if matches!(
+        dtype,
+        DType::F6E2M3 | DType::F6E3M2 | DType::F4 | DType::F8E8M0
+    ) {
+        return Err(PyValueError::new_err(
+            "packed dtype is not supported by this interface",
+        ));
+    }
+    let size = shape
+        .iter()
+        .try_fold(dtype.size_in_bytes(), |size, dim| size.checked_mul(*dim));
+    if size != Some(data.len()) {
+        return Err(PyValueError::new_err(
+            "tensor buffer size does not match shape and dtype",
+        ));
+    }
+    py.detach(|| Tensor::from_raw_buffer(data, dtype, &shape, &Device::Cpu))
+        .map(PyTensor)
+        .map_err(wrap_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (input, weight, bias = None, *, padding = 0, stride = 1, dilation = 1, groups = 1))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the binding exposes the convolution parameters and Python token"
+)]
+fn _conv2d(
+    input: &PyTensor,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    padding: usize,
+    stride: usize,
+    dilation: usize,
+    groups: usize,
+    py: Python<'_>,
+) -> PyResult<PyTensor> {
+    if stride == 0 || dilation == 0 || groups == 0 {
+        return Err(PyValueError::new_err(
+            "stride, dilation and groups must be positive",
+        ));
+    }
+    py.detach(|| {
+        let output = input
+            .0
+            .conv2d(&weight.0, padding, stride, dilation, groups)?;
+        match bias {
+            Some(bias) => output.broadcast_add(&bias.0.reshape((1, bias.0.elem_count(), 1, 1))?),
+            None => Ok(output),
+        }
+    })
+    .map(PyTensor)
+    .map_err(wrap_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (input, groups, weight = None, bias = None, eps = 1e-5))]
+fn _group_norm(
+    input: &PyTensor,
+    groups: usize,
+    weight: Option<&PyTensor>,
+    bias: Option<&PyTensor>,
+    eps: f64,
+    py: Python<'_>,
+) -> PyResult<PyTensor> {
+    if groups == 0 {
+        return Err(PyValueError::new_err("group count must be positive"));
+    }
+    py.detach(|| {
+        let channels = input.0.dim(1)?;
+        let weight = match weight {
+            Some(weight) => weight.0.clone(),
+            None => Tensor::ones(channels, input.0.dtype(), input.0.device())?,
+        };
+        let bias = match bias {
+            Some(bias) => bias.0.clone(),
+            None => Tensor::zeros(channels, input.0.dtype(), input.0.device())?,
+        };
+        candle_nn::GroupNorm::new(weight, bias, channels, groups, eps)?.forward(&input.0)
+    })
+    .map(PyTensor)
+    .map_err(wrap_err)
+}
+
 #[cfg(feature = "onnx")]
 fn candle_onnx_m(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     use onnx::{PyONNXModel, PyONNXTensorDescriptor};
@@ -1620,6 +1894,10 @@ fn candle_onnx_m(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pymodule]
 fn candle(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    accelerator::register(m)?;
+    device_conv_pool::register(m)?;
+    device_nn::register(m)?;
+    device_rng::register(m)?;
     let utils = PyModule::new(py, "utils")?;
     candle_utils(py, &utils)?;
     m.add_submodule(&utils)?;
@@ -1642,6 +1920,12 @@ fn candle(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("f16", PyDType(DType::F16))?;
     m.add("f32", PyDType(DType::F32))?;
     m.add("f64", PyDType(DType::F64))?;
+    m.add("_i16", PyDType(DType::I16))?;
+    m.add("_i32", PyDType(DType::I32))?;
+    m.add("_f8e4m3", PyDType(DType::F8E4M3))?;
+    m.add_function(wrap_pyfunction!(_from_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(_conv2d, m)?)?;
+    m.add_function(wrap_pyfunction!(_group_norm, m)?)?;
     m.add_function(wrap_pyfunction!(cat, m)?)?;
     m.add_function(wrap_pyfunction!(ones, m)?)?;
     m.add_function(wrap_pyfunction!(rand, m)?)?;

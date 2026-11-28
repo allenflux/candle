@@ -1,6 +1,6 @@
 import candle
 from candle import Tensor, QTensor
-from candle.utils import load_safetensors, save_gguf, load_gguf, save_safetensors
+from candle.utils import load_safetensors, load_safetensors_with_metadata, save_gguf, load_gguf, save_safetensors
 from pathlib import Path
 
 TEST_DIR = Path(__file__).parent.parent / "_workdir"
@@ -21,6 +21,23 @@ def test_can_roundtrip_safetensors():
         assert tensors[key].values() == loaded_tensors[key].values(), "Values are not equal"
         assert tensors[key].shape == loaded_tensors[key].shape, "Shapes are not equal"
         assert str(tensors[key].dtype) == str(loaded_tensors[key].dtype), "Dtypes are not equal"
+
+
+def test_can_roundtrip_safetensors_metadata(tmp_path):
+    path = tmp_path / "checkpoint.safetensors"
+    tensors = {
+        "weight": candle.tensor([[1.25, -2.5]]).to(dtype=candle.bf16),
+        "empty": candle.zeros((0, 3)),
+    }
+    for metadata in (None, {}, {"format": "pt", "name": "测试模型"}):
+        save_safetensors(path, tensors, metadata=metadata)
+        loaded_tensors, loaded_metadata = load_safetensors_with_metadata(path, device="cpu")
+        assert loaded_metadata == metadata
+        assert loaded_tensors["weight"].values() == [[1.25, -2.5]]
+        assert str(loaded_tensors["weight"].dtype) == "BF16"
+        assert loaded_tensors["empty"].shape == (0, 3)
+        assert loaded_tensors["weight"].device == "cpu"
+        assert load_safetensors(path)["weight"].values() == [[1.25, -2.5]]
 
 
 def test_can_roundtrip_gguf():

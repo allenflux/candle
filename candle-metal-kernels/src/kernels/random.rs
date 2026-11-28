@@ -71,3 +71,32 @@ pub fn call_random_normal(
     encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
     Ok(())
 }
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes the Metal pipeline and Philox parameters"
+)]
+pub fn call_random_philox(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    name: &'static str,
+    state: (u64, u64),
+    length: u32,
+    normal: bool,
+    buffer: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, Source::Random, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    let (groups, group_size) = linear_split(&pipeline, length.div_ceil(4) as usize);
+    let (seed, offset) = state;
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(encoder, "random_philox {name} elems={length}");
+    set_params!(
+        encoder,
+        (length, seed, offset, normal as u32, Output::new(buffer))
+    );
+    encoder.dispatch_thread_groups(groups, group_size);
+    Ok(())
+}

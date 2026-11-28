@@ -32,6 +32,7 @@ pub struct MetalDevice {
     /// Unique identifier, the registryID is not sufficient as it identifies the GPU rather than
     /// the device itself.
     pub(crate) id: DeviceId,
+    pub(crate) ordinal: usize,
 
     /// Raw metal device: <https://developer.apple.com/documentation/metal/mtldevice?language=objc>
     pub(crate) device: Device,
@@ -95,6 +96,19 @@ impl std::ops::Deref for MetalDevice {
 }
 
 impl MetalDevice {
+    pub fn device_count() -> usize {
+        Device::all().len()
+    }
+
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Wait for outstanding work and release cached buffers no longer owned by tensors.
+    pub fn empty_cache(&self) -> Result<()> {
+        self.wait_until_completed()
+    }
+
     pub fn id(&self) -> DeviceId {
         self.id
     }
@@ -243,6 +257,10 @@ impl MetalDevice {
     /// allocates the buffer and copies over the existing data before returning the MTLBuffer.
     pub fn new_buffer_with_data<T>(&self, data: &[T]) -> Result<Arc<Buffer>> {
         let size = core::mem::size_of_val(data);
+        if size == 0 {
+            // Metal requires a backing allocation even when the storage is logically empty.
+            return self.allocate_buffer(size);
+        }
         let new_buffer = self
             .device
             .new_buffer_with_data(data.as_ptr().cast(), size, RESOURCE_OPTIONS)

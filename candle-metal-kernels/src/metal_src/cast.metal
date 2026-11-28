@@ -102,3 +102,7 @@ init_cast_all(bf16, bfloat);
 init_cast_all(i64, int64_t);
 init_cast_all(u32, uint32_t);
 init_cast_all(u8, uint8_t);
+init_cast(i16, int16_t, i64, int64_t);
+init_cast(i32, int32_t, i64, int64_t);
+init_cast(i64, int64_t, i16, int16_t);
+init_cast(i64, int64_t, i32, int32_t);

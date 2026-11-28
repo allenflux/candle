@@ -918,6 +918,48 @@ impl Tensor {
         }
     }
 
+    /// Returns a view selecting `len` elements spaced by `step` along `dim`.
+    pub fn narrow_with_step<D: Dim>(
+        &self,
+        dim: D,
+        start: usize,
+        len: usize,
+        step: usize,
+    ) -> Result<Self> {
+        let dim = dim.to_index(self.shape(), "narrow_with_step")?;
+        if step == 0 {
+            bail!("narrow_with_step requires a positive step");
+        }
+        if step == 1 {
+            return self.narrow(dim, start, len);
+        }
+        let span = if len == 0 {
+            0
+        } else {
+            (len - 1)
+                .checked_mul(step)
+                .and_then(|last| last.checked_add(1))
+                .ok_or_else(|| Error::Msg("strided slice length overflows usize".into()))?
+        };
+        let slice = self.narrow(dim, start, span)?;
+        let mut dims = slice.dims().to_vec();
+        let mut strides = slice.stride().to_vec();
+        dims[dim] = len;
+        strides[dim] = strides[dim]
+            .checked_mul(step)
+            .ok_or_else(|| Error::Msg("strided slice stride overflows usize".into()))?;
+        let tensor = Tensor_ {
+            id: TensorId::new(),
+            storage: slice.storage.clone(),
+            layout: Layout::new(dims.into(), strides, slice.layout().start_offset()),
+            op: BackpropOp::new1(&slice, |arg| Op::StridedStep(arg, dim, step)),
+            is_variable: false,
+            dtype: self.dtype,
+            device: self.device.clone(),
+        };
+        Ok(Tensor(Arc::new(tensor)))
+    }
+
     fn squeeze_dims(self, dims: &[usize]) -> Result<Self> {
         match dims {
             [] => Ok(self),
@@ -2489,7 +2531,12 @@ impl Tensor {
             Ok(self.clone())
         } else {
             let shape = self.shape();
-            let storage = self.storage().to_dtype(self.layout(), dtype)?;
+            let storage = if shape.elem_count() == 0 {
+                // An empty tensor has no elements requiring initialization.
+                unsafe { self.device().alloc_uninit(shape, dtype)? }
+            } else {
+                self.storage().to_dtype(self.layout(), dtype)?
+            };
             let op = BackpropOp::new1(self, Op::ToDType);
             Ok(from_storage(storage, shape.clone(), op, false))
         }
@@ -2641,9 +2688,13 @@ impl Tensor {
         let dim = dim.to_index_plus_one(self.shape(), "unsqueeze")?;
         // Cannot panic because to_index_plus_one already checks dimensions
         dims.insert(dim, 1);
-        // Any stride would work here, but we pick one so as to maximize the probability to remain
-        // C contiguous.
-        let stride = if dim < strides.len() { strides[dim] } else { 1 };
+        let stride = if dim < strides.len() {
+            strides[dim]
+                .checked_mul(dims[dim + 1])
+                .ok_or_else(|| Error::Msg("unsqueeze stride overflows usize".into()))?
+        } else {
+            1
+        };
         strides.insert(dim, stride);
         let tensor_ = Tensor_ {
             id: TensorId::new(),
@@ -2798,6 +2849,39 @@ impl Tensor {
     #[inline]
     pub(crate) fn same_storage(&self, rhs: &Self) -> bool {
         self.storage_key() == rhs.storage_key()
+    }
+
+    /// Copies values into existing contiguous storage, preserving aliases of the destination.
+    /// The source may itself be strided, but must be on the same device with the same shape and dtype.
+    pub fn copy_from_contiguous(&self, source: &Self) -> Result<()> {
+        if self.shape() != source.shape()
+            || self.dtype() != source.dtype()
+            || !self.device().same_device(source.device())
+        {
+            crate::bail!("copy destination and source must have the same shape, dtype and device");
+        }
+        if !self.is_contiguous() {
+            crate::bail!("copy destination must be contiguous");
+        }
+        if self.same_storage(source) {
+            if self.layout().start_offset() == source.layout().start_offset()
+                && self.layout().stride() == source.layout().stride()
+            {
+                return Ok(());
+            }
+            crate::bail!("copy source and destination share storage");
+        }
+        // Acquire the two locks in storage-address order even if concurrent calls copy
+        // in opposite directions. The Arcs keep the addresses stable for this call.
+        if Arc::as_ptr(&self.storage) < Arc::as_ptr(&source.storage) {
+            let (mut destination, layout) = self.storage_mut_and_layout();
+            let (source, source_layout) = source.storage_and_layout();
+            source.copy_strided_src(&mut destination, layout.start_offset(), source_layout)
+        } else {
+            let (source, source_layout) = source.storage_and_layout();
+            let (mut destination, layout) = self.storage_mut_and_layout();
+            source.copy_strided_src(&mut destination, layout.start_offset(), source_layout)
+        }
     }
 
     /// Normalize a 'relative' axis value: positive values are kept, negative

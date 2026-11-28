@@ -418,11 +418,50 @@ pub fn load_buffer(data: &[u8], device: &Device) -> Result<HashMap<String, Tenso
         .collect()
 }
 
+/// A safetensors checkpoint together with its optional file metadata.
+pub struct LoadedSafetensors {
+    pub tensors: HashMap<String, Tensor>,
+    pub metadata: Option<HashMap<String, String>>,
+}
+
+/// Reads tensors and metadata from the same file snapshot.
+pub fn load_with_metadata<P: AsRef<Path>>(
+    filename: P,
+    device: &Device,
+) -> Result<LoadedSafetensors> {
+    let bytes = std::fs::read(filename.as_ref())?;
+    let (_, header) = SafeTensors::read_metadata(&bytes)?;
+    // The header reader validates the offsets against the size of the data section.
+    let data = &bytes[bytes.len() - header.data_len()..];
+    let tensors = header
+        .tensors()
+        .into_iter()
+        .map(|(name, info)| {
+            let (start, end) = info.data_offsets;
+            let view = st::TensorView::new(info.dtype, info.shape.clone(), &data[start..end])?;
+            Ok((name, view.load(device)?))
+        })
+        .collect::<Result<_>>()?;
+    Ok(LoadedSafetensors {
+        tensors,
+        metadata: header.metadata().clone(),
+    })
+}
+
 pub fn save<K: AsRef<str> + Ord + std::fmt::Display, P: AsRef<Path>>(
     tensors: &HashMap<K, Tensor>,
     filename: P,
 ) -> Result<()> {
-    Ok(st::serialize_to_file(tensors, None, filename.as_ref())?)
+    save_with_metadata(tensors, None, filename)
+}
+
+/// Writes tensors with optional string metadata in the file header.
+pub fn save_with_metadata<K: AsRef<str> + Ord + std::fmt::Display, P: AsRef<Path>>(
+    tensors: &HashMap<K, Tensor>,
+    metadata: Option<HashMap<String, String>>,
+    filename: P,
+) -> Result<()> {
+    Ok(st::serialize_to_file(tensors, metadata, filename.as_ref())?)
 }
 
 #[derive(yoke::Yokeable)]

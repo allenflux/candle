@@ -56,6 +56,15 @@ def load_safetensors(path: Union[str, PathLike]) -> Dict[str, Tensor]:
     pass
 
 @staticmethod
+def load_safetensors_with_metadata(
+    path: Union[str, PathLike], *, device: Optional[Device] = None
+) -> Tuple[Dict[str, Tensor], Optional[Dict[str, str]]]:
+    """
+    Loads tensors and optional string metadata from a safetensors file. The default device is CPU.
+    """
+    pass
+
+@staticmethod
 def save_gguf(path, tensors, metadata):
     """
     Save quantized tensors and metadata to a GGUF file.
@@ -63,8 +72,10 @@ def save_gguf(path, tensors, metadata):
     pass
 
 @staticmethod
-def save_safetensors(path: Union[str, PathLike], tensors: Dict[str, Tensor]) -> None:
+def save_safetensors(
+    path: Union[str, PathLike], tensors: Dict[str, Tensor], *, metadata: Optional[Dict[str, str]] = None
+) -> None:
     """
-    Saves a dictionary of tensors to a safetensors file.
+    Saves a dictionary of tensors and optional string metadata to a safetensors file.
     """
     pass

@@ -1,4 +1,4 @@
-//! 1D and 2D Convolutions
+//! 1D, 2D and 3D convolutions
 //!
 use crate::{op::BackpropOp, op::Op, Error, Result, Tensor};
 
@@ -126,6 +126,59 @@ impl ParamsConvTranspose2D {
     pub(crate) fn out_dims(&self) -> Vec<usize> {
         vec![self.b_size, self.c_out, self.out_h(), self.out_w()]
     }
+}
+
+fn conv3d_output_size(
+    input: usize,
+    kernel: usize,
+    padding: usize,
+    stride: usize,
+    dilation: usize,
+) -> Result<usize> {
+    if input == 0 || kernel == 0 || stride == 0 || dilation == 0 {
+        crate::bail!("conv3d spatial sizes, stride and dilation must be positive");
+    }
+    let padded = padding.checked_mul(2).and_then(|v| input.checked_add(v));
+    let span = dilation
+        .checked_mul(kernel - 1)
+        .and_then(|v| v.checked_add(1));
+    match padded
+        .zip(span)
+        .and_then(|(padded, span)| padded.checked_sub(span))
+    {
+        Some(remainder) => Ok(remainder / stride + 1),
+        None => crate::bail!("conv3d kernel exceeds the padded input or the geometry overflows"),
+    }
+}
+
+fn conv3d_indices(
+    count: usize,
+    start: usize,
+    step: usize,
+    device: &crate::Device,
+) -> Result<Tensor> {
+    let indices = (0..count)
+        .map(|n| u32::try_from(start + n * step))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::Msg("conv3d index exceeds uint32".into()))?;
+    Tensor::from_vec(indices, count, device)
+}
+
+fn insert_kernel_gaps(kernel: &Tensor, dim: usize, dilation: usize) -> Result<Tensor> {
+    let count = kernel.dim(dim)?;
+    if dilation == 1 || count == 1 {
+        return Ok(kernel.clone());
+    }
+    let mut slices = Vec::with_capacity(count);
+    for index in 0..count {
+        let slice = kernel.narrow(dim, index, 1)?;
+        slices.push(if index + 1 == count {
+            slice
+        } else {
+            slice.pad_with_zeros(dim, 0, dilation - 1)?
+        });
+    }
+    Tensor::cat(&slices, dim)
 }
 
 impl Tensor {
@@ -295,6 +348,108 @@ impl Tensor {
         groups: usize,
     ) -> Result<Self> {
         self.conv2d_with_algo(kernel, padding, stride, dilation, groups, None)
+    }
+
+    /// Applies a grouped 3D convolution to NCDHW input and OIDHW weights.
+    /// The depth dimension is folded into the existing 2D convolution kernels.
+    pub fn conv3d(
+        &self,
+        kernel: &Self,
+        padding: [usize; 3],
+        stride: [usize; 3],
+        dilation: [usize; 3],
+        groups: usize,
+    ) -> Result<Self> {
+        let &[batch, channels, depth, height, width] = self.dims() else {
+            crate::bail!("conv3d expects an NCDHW input");
+        };
+        let &[out_channels, group_channels, kd, kh, kw] = kernel.dims() else {
+            crate::bail!("conv3d expects OIDHW weights");
+        };
+        if groups == 0
+            || group_channels == 0
+            || group_channels.checked_mul(groups) != Some(channels)
+            || out_channels == 0
+            || !out_channels.is_multiple_of(groups)
+        {
+            crate::bail!("conv3d channels do not match the requested groups");
+        }
+        let [od, oh, ow] = [
+            conv3d_output_size(depth, kd, padding[0], stride[0], dilation[0])?,
+            conv3d_output_size(height, kh, padding[1], stride[1], dilation[1])?,
+            conv3d_output_size(width, kw, padding[2], stride[2], dilation[2])?,
+        ];
+        let dtype = self.dtype();
+        if dtype != kernel.dtype() || !self.device().same_device(kernel.device()) {
+            crate::bail!("conv3d input and weights must have the same dtype and device");
+        }
+        if batch == 0 {
+            return Tensor::zeros((0, out_channels, od, oh, ow), dtype, self.device());
+        }
+        let work_dtype = match dtype {
+            crate::DType::BF16 | crate::DType::F16 => crate::DType::F32,
+            dtype => dtype,
+        };
+        let mut input = self
+            .to_dtype(work_dtype)?
+            .pad_with_zeros(2, padding[0], padding[0])?;
+        let mut kernel = kernel.to_dtype(work_dtype)?;
+        let spatial_padding = if padding[1] == padding[2] {
+            padding[1]
+        } else {
+            input = input.pad_with_zeros(3, padding[1], padding[1])?;
+            input = input.pad_with_zeros(4, padding[2], padding[2])?;
+            0
+        };
+        let spatial_dilation = if dilation[1] == dilation[2] {
+            dilation[1]
+        } else {
+            kernel = insert_kernel_gaps(&kernel, 3, dilation[1])?;
+            kernel = insert_kernel_gaps(&kernel, 4, dilation[2])?;
+            1
+        };
+        let spatial_stride = if stride[1] == stride[2] { stride[1] } else { 1 };
+        let (_, _, _, padded_h, padded_w) = input.shape().dims5()?;
+        let batch_depth = batch
+            .checked_mul(od)
+            .ok_or_else(|| Error::Msg("conv3d batch and depth overflow".into()))?;
+        let mut result: Option<Tensor> = None;
+        for offset in 0..kd {
+            let depths = conv3d_indices(od, offset * dilation[0], stride[0], input.device())?;
+            let planes = input.index_select(&depths, 2)?.transpose(1, 2)?.reshape((
+                batch_depth,
+                channels,
+                padded_h,
+                padded_w,
+            ))?;
+            let weights = kernel.narrow(2, offset, 1)?.squeeze(2)?;
+            let mut partial = planes.conv2d(
+                &weights,
+                spatial_padding,
+                spatial_stride,
+                spatial_dilation,
+                groups,
+            )?;
+            if stride[1] != stride[2] {
+                if stride[1] > 1 {
+                    let rows = conv3d_indices(oh, 0, stride[1], input.device())?;
+                    partial = partial.index_select(&rows, 2)?;
+                }
+                if stride[2] > 1 {
+                    let columns = conv3d_indices(ow, 0, stride[2], input.device())?;
+                    partial = partial.index_select(&columns, 3)?;
+                }
+            }
+            result = Some(match result {
+                Some(value) => (&value + &partial)?,
+                None => partial,
+            });
+        }
+        let result = result.ok_or_else(|| Error::Msg("empty conv3d weights".into()))?;
+        result
+            .reshape((batch, od, out_channels, oh, ow))?
+            .transpose(1, 2)?
+            .to_dtype(dtype)
     }
 
     pub fn conv2d_with_algo(

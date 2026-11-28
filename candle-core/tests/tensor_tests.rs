@@ -1,6 +1,39 @@
 use candle_core::{test_device, test_utils, DType, Device, IndexOp, Result, Tensor, D};
 use float8::F8E4M3;
 
+#[test]
+fn stepped_view_preserves_base_storage_and_gradient() -> Result<()> {
+    let variable = candle_core::Var::new(&[0f32, 1., 2., 3., 4., 5.], &Device::Cpu)?;
+    let view = variable.narrow_with_step(0, 1, 3, 2)?;
+    assert_eq!(view.to_vec1::<f32>()?, [1., 3., 5.]);
+    assert_eq!(view.stride(), &[2]);
+    assert_eq!(view.layout().start_offset(), 1);
+    let grads = view.sum_all()?.backward()?;
+    assert_eq!(
+        grads.get(&variable).unwrap().to_vec1::<f32>()?,
+        [0., 1., 0., 1., 0., 1.]
+    );
+    assert!(variable.narrow_with_step(0, 1, 4, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn copy_into_contiguous_view_preserves_base_storage() -> Result<()> {
+    let destination = Tensor::zeros((4, 2), DType::F32, &Device::Cpu)?;
+    let view = destination.narrow(0, 1, 2)?;
+    let source = Tensor::new(&[[1f32, 2.], [3., 4.]], &Device::Cpu)?.t()?;
+    view.copy_from_contiguous(&source)?;
+    assert_eq!(
+        destination.to_vec2::<f32>()?,
+        [[0., 0.], [1., 3.], [2., 4.], [0., 0.]]
+    );
+    view.copy_from_contiguous(&view.reshape((2, 2))?)?;
+    assert!(view
+        .copy_from_contiguous(&destination.narrow(0, 0, 2)?)
+        .is_err());
+    Ok(())
+}
+
 fn zeros(device: &Device) -> Result<()> {
     let tensor = Tensor::zeros((5, 2), DType::F32, device)?;
     let (dim1, dim2) = tensor.dims2()?;

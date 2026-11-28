@@ -580,6 +580,10 @@ impl BackendStorage for MetalStorage {
                 (DType::I64, DType::F32) => "cast_i64_f32",
                 (DType::I64, DType::U32) => "cast_i64_u32",
                 (DType::I64, DType::U8) => "cast_i64_u8",
+                (DType::I16, DType::I64) => "cast_i16_i64",
+                (DType::I32, DType::I64) => "cast_i32_i64",
+                (DType::I64, DType::I16) => "cast_i64_i16",
+                (DType::I64, DType::I32) => "cast_i64_i32",
 
                 (DType::F16, DType::BF16) => "cast_f16_bf16",
                 (DType::F16, DType::F32) => "cast_f16_f32",
@@ -633,6 +637,10 @@ impl BackendStorage for MetalStorage {
                 (DType::I64, DType::F16) => "cast_i64_f16_strided",
                 (DType::I64, DType::U32) => "cast_i64_u32_strided",
                 (DType::I64, DType::U8) => "cast_i64_u8_strided",
+                (DType::I16, DType::I64) => "cast_i16_i64_strided",
+                (DType::I32, DType::I64) => "cast_i32_i64_strided",
+                (DType::I64, DType::I16) => "cast_i64_i16_strided",
+                (DType::I64, DType::I32) => "cast_i64_i32_strided",
 
                 (DType::U32, DType::BF16) => "cast_u32_bf16_strided",
                 (DType::U32, DType::F16) => "cast_u32_f16_strided",
@@ -972,10 +980,10 @@ impl BackendStorage for MetalStorage {
             // Make the kernel contiguous if not already the case.
             let mut kernel_c = self.device().zeros_impl(kernel_l.shape(), kernel.dtype())?;
             kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l = Layout::contiguous_with_offset((1, n, k), kernel_l.start_offset())
+            let kernel_l = Layout::contiguous((1, n, k))
                 .transpose(1, 2)?
                 .broadcast_as((b, k, n))?;
-            col.matmul(kernel, (b, m, n, k), &col_l, &kernel_l)?
+            col.matmul(&kernel_c, (b, m, n, k), &col_l, &kernel_l)?
         };
         let res_l = Layout::contiguous((b, l_out, n)).transpose(1, 2)?;
         let mut res_t = self.device().zeros_impl(res_l.shape(), res.dtype())?;
@@ -1175,10 +1183,10 @@ impl BackendStorage for MetalStorage {
             // Make the kernel contiguous if not already the case.
             let mut kernel_c = self.device().zeros_impl(kernel_l.shape(), kernel.dtype())?;
             kernel.copy_strided_src(&mut kernel_c, 0, kernel_l)?;
-            let kernel_l = Layout::contiguous_with_offset((1, n, k), kernel_l.start_offset())
+            let kernel_l = Layout::contiguous((1, n, k))
                 .transpose(1, 2)?
                 .broadcast_as((b, k, n))?;
-            col.matmul(kernel, (b, m, n, k), &col_l, &kernel_l)?
+            col.matmul(&kernel_c, (b, m, n, k), &col_l, &kernel_l)?
         };
         let res_l = Layout::contiguous((b, h_out, w_out, n))
             .transpose(1, 2)?
@@ -2001,6 +2009,9 @@ impl MetalStorage {
     }
 
     pub(crate) fn to_cpu<T: Clone>(&self) -> Result<Vec<T>> {
+        if self.count == 0 {
+            return Ok(Vec::new());
+        }
         let size = self.count * self.dtype.size_in_bytes();
         let buffer = self
             .device
@@ -2022,7 +2033,9 @@ impl BackendDevice for MetalDevice {
     type Storage = MetalStorage;
 
     fn new(ordinal: usize) -> Result<Self> {
-        let device = Device::all().swap_remove(ordinal);
+        let device = Device::all().into_iter().nth(ordinal).ok_or_else(|| {
+            crate::Error::Msg(format!("Metal device ordinal {ordinal} is not available"))
+        })?;
         let command_queue = device.new_command_queue().map_err(MetalError::from)?;
         #[cfg(feature = "metal-debug-labels")]
         command_queue.setLabel(Some(&NSString::from_str("candle-metal")));
@@ -2042,6 +2055,7 @@ impl BackendDevice for MetalDevice {
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
         Ok(Self {
             id: DeviceId::new(),
+            ordinal,
             device,
             commands: Arc::new(commands),
             buffers: Arc::new(RwLock::new(HashMap::new())),

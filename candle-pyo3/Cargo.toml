@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 [dependencies]
 accelerate-src = { workspace = true, optional = true }
 candle = { workspace = true }
+candle-metal-kernels = { workspace = true, optional = true }
 candle-nn = { workspace = true }
 candle-onnx = { workspace = true, optional = true }
 half = { workspace = true }
@@ -30,5 +31,6 @@ pyo3-build-config = "0.29"
 default = []
 accelerate = ["dep:accelerate-src", "candle/accelerate"]
 cuda = ["candle/cuda"]
+metal = ["candle/metal", "candle-nn/metal", "dep:candle-metal-kernels"]
 mkl = ["dep:intel-mkl-src", "candle/mkl"]
 onnx = ["dep:candle-onnx"]

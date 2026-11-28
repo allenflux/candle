@@ -230,3 +230,70 @@ RANDOM_OPS(f16, half)
 #if __METAL_VERSION__ >= 310
 RANDOM_OPS(bf16, bfloat)
 #endif
+
+// The compatibility stream uses the PyTorch 2.15 MPS counter layout and
+// nine Philox round updates, independently of Candle's generic generator.
+METAL_FUNC uint4 philox_mps_block(ulong seed, ulong index) {
+    uint4 block(0u, 0u, uint(index >> 32), uint(index));
+    uint2 key(uint(seed >> 32), uint(seed));
+    for (uint round = 0; round < 9; ++round) {
+        const ulong first = ulong(block.x) * 0xD2511F53u;
+        const ulong second = ulong(block.z) * 0xCD9E8D57u;
+        block = uint4(uint(second >> 32) ^ block.y ^ key.x, uint(second),
+                      uint(first >> 32) ^ block.w ^ key.y, uint(first));
+        key += uint2(0x9E3779B9u, 0xBB67AE85u);
+    }
+    return block;
+}
+
+METAL_FUNC float philox_mps_uniform(uint word) {
+    return float(word & 0x7FFFFFFFu) * 4.6566127342e-10f;
+}
+
+METAL_FUNC float2 philox_mps_normal(uint2 pair) {
+    const float radius_source = max(philox_mps_uniform(pair.x), numeric_limits<float>::epsilon());
+    const float angle = TWO_PI * philox_mps_uniform(pair.y);
+    const float radius = precise::sqrt(-2.0f * precise::log(radius_source));
+    float cosine;
+    const float sine = precise::sincos(angle, cosine);
+    return radius * float2(cosine, sine);
+}
+
+template<typename T>
+METAL_FUNC void philox_mps_fill(uint size, ulong seed, ulong offset, uint normal, device T *output, uint thread_id) {
+    const ulong start = ulong(thread_id) * 4;
+    if (start >= size) {
+        return;
+    }
+
+    const uint4 words = philox_mps_block(seed, offset + thread_id);
+    const uint count = min(4u, size - uint(start));
+    if (normal != 0) {
+        const float2 a = philox_mps_normal(words.xy);
+        const float2 b = philox_mps_normal(words.zw);
+        const float4 samples(a, b);
+        for (uint i = 0; i < count; ++i) {
+            output[start + i] = static_cast<T>(samples[i]);
+        }
+    } else {
+        for (uint i = 0; i < count; ++i) {
+            // Materialize the narrow cast before checking the excluded upper endpoint.
+            volatile T rounded = static_cast<T>(philox_mps_uniform(words[i]));
+            const T result = rounded;
+            output[start + i] = float(result) == 1.0f ? static_cast<T>(0) : result;
+        }
+    }
+}
+
+#define PHILOX_MPS_KERNEL(NAME, TYPE) \
+kernel void NAME( \
+    constant uint &size, constant ulong &seed, constant ulong &offset, constant uint &normal, \
+    device TYPE *output, uint thread_id [[thread_position_in_grid]]) { \
+    philox_mps_fill<TYPE>(size, seed, offset, normal, output, thread_id); \
+}
+
+PHILOX_MPS_KERNEL(philox_mps_f32, float)
+PHILOX_MPS_KERNEL(philox_mps_f16, half)
+#if __METAL_VERSION__ >= 310
+PHILOX_MPS_KERNEL(philox_mps_bf16, bfloat)
+#endif

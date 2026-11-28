@@ -178,9 +178,9 @@ define_unary_op(usqr, x * x);
 define_unary_op(urecip, recip(x));
 define_unary_op(uneg, -x);
 define_unary_op(uid, x);
-define_unary_op(ugelu, gelu(x));
+define_unary_op(ugelu, gelu(static_cast<float>(x)));
 define_unary_op(urelu, x < 0 ? 0 : x);
-define_unary_op(usilu, x / (1 + exp(-x)));
+define_unary_op(usilu, static_cast<float>(x) / (1.0f + exp(-static_cast<float>(x))));
 define_unary_op(ugelu_erf, gelu_erf(x));
 define_unary_op(usqrt, sqrt(x));
 define_unary_op(ucos, cos(x));
@@ -193,7 +193,7 @@ define_unary_op(ufloor, floor(x));
 define_unary_op(uround, round(x));
 define_unary_op(uerf, erf(x));
 define_unary_op(usign, sign(x));
-define_unary_op(usigmoid, sigmoid(x));
+define_unary_op(usigmoid, sigmoid(static_cast<float>(x)));
 // tanh may create NaN on large values, e.g. 45 rather than outputting 1.
 // This has been an issue for the encodec example.
 define_unary_op(utanh, precise::tanh(x));

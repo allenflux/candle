@@ -129,6 +129,7 @@ impl Tensor {
                     | Op::Transpose(node, _, _)
                     | Op::Permute(node, _)
                     | Op::Narrow(node, _, _, _)
+                    | Op::StridedStep(node, _, _)
                     | Op::Unary(node, _)
                     | Op::Elu(node, _)
                     | Op::Powf(node, _)
@@ -594,6 +595,20 @@ impl Tensor {
                         };
                         let sum_grad = grads.or_insert(arg)?;
                         *sum_grad = sum_grad.add(&arg_grad)?
+                    }
+                    &Op::StridedStep(ref arg, dim, step) => {
+                        let sum_grad = grads.or_insert(arg)?;
+                        if grad.elem_count() > 0 {
+                            let len = grad.dim(dim)?;
+                            let indexes = (0..len)
+                                .map(|index| u32::try_from(index * step))
+                                .collect::<std::result::Result<Vec<_>, _>>()
+                                .map_err(|_| {
+                                    Error::Msg("strided slice index exceeds uint32".into())
+                                })?;
+                            let indexes = Tensor::from_vec(indexes, len, grad.device())?;
+                            *sum_grad = sum_grad.index_add(&indexes, &grad, dim)?;
+                        }
                     }
                     Op::Unary(_, UnaryOp::Floor)
                     | Op::Unary(_, UnaryOp::Round)
